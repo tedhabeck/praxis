@@ -333,6 +333,56 @@ pub enum UpgradeAction {
     Passthrough,
 }
 
+/// Whether a listener rewrites request paths into one canonical form.
+///
+/// ```
+/// use praxis_core::config::PathNormalization;
+///
+/// let mode: PathNormalization = serde_yaml::from_str("none").unwrap();
+/// assert_eq!(mode, PathNormalization::None);
+/// assert_eq!(PathNormalization::default(), PathNormalization::Canonical);
+/// ```
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathNormalization {
+    /// Rewrite each path into its canonical form before routing and refuse
+    /// spellings that have no safe canonical form. Risk: an upstream that
+    /// treats `//a` or `/%61` differently from `/a` receives only the
+    /// canonical spelling.
+    #[default]
+    Canonical,
+
+    /// Forward the path as received, refusing only `..`. Risk: a route,
+    /// condition or policy rule written for `/admin` can be bypassed with a
+    /// second spelling such as `//admin` or `/%61dmin`.
+    None,
+}
+
+/// What a listener does with escaped path separators (`%2F`, `%5C`).
+///
+/// ```
+/// use praxis_core::config::EscapedSlashes;
+///
+/// let mode: EscapedSlashes = serde_yaml::from_str("keep").unwrap();
+/// assert_eq!(mode, EscapedSlashes::Keep);
+/// assert_eq!(EscapedSlashes::default(), EscapedSlashes::Reject);
+/// ```
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EscapedSlashes {
+    /// Refuse a path containing `%2F` or `%5C`. Risk: upstreams that carry
+    /// an escaped slash inside one segment (such as project names in an API
+    /// path) cannot be reached.
+    #[default]
+    Reject,
+
+    /// Forward `%2F` and `%5C` with uppercase hex, refusing a path in which
+    /// any piece between separators is `.` or `..`. Risk: an upstream that
+    /// decodes `%2F` into `/` sees more segments than the rules judged, so a
+    /// rule on `/a/b` does not cover `/a%2Fb`.
+    Keep,
+}
+
 /// Normalize an HTTP Upgrade protocol identifier as an RFC token or token/version.
 fn normalize_upgrade_protocol(protocol: &str) -> Option<String> {
     let mut parts = protocol.split('/');
