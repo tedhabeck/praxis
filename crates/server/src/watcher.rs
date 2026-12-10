@@ -1121,6 +1121,71 @@ mod tests {
     }
 
     #[test]
+    fn reload_rejects_non_canonical_route_path_and_keeps_old_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        std::fs::write(&config_path, VALID_YAML).unwrap();
+
+        let mut config = Config::from_yaml(VALID_YAML).unwrap();
+        let registry = FilterRegistry::with_builtins();
+        let health_registry = Arc::new(std::collections::HashMap::new());
+        let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+        let session_stores = Arc::new(praxis_filter::SessionStoreRegistry::new());
+        let slow_start_registry = Arc::new(praxis_filter::SlowStartRegistry::new());
+        let subrequest_client = praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8));
+        let pipelines = crate::pipelines::resolve_pipelines(
+            &config,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &session_stores,
+            &subrequest_client,
+        )
+        .unwrap();
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let listener_meta = praxis_protocol::http::health::new_listener_meta_store(
+            praxis_protocol::http::health::listener_meta_from_config(&config),
+        );
+        let cluster_meta = praxis_protocol::http::health::new_cluster_meta_store(
+            praxis_protocol::http::health::cluster_meta_from_config(&config),
+        );
+        let original_hash = composite_hash(VALID_YAML, &[]);
+        let mut hash = original_hash;
+
+        let with_route = VALID_YAML.replace(
+            "    filters:\n",
+            "    filters:\n      - filter: router\n        routes:\n          - path_prefix: \"/caf%c3%a9\"\n            cluster: web\n",
+        );
+        std::fs::write(&config_path, with_route).unwrap();
+        let ok = handle_reload(
+            &config_path,
+            &[],
+            &mut config,
+            &mut hash,
+            &registry,
+            &pipelines,
+            &listener_meta,
+            &cluster_meta,
+            &health_shutdown,
+            None,
+            &kv_stores,
+            &session_stores,
+            &slow_start_registry,
+            &subrequest_client,
+            None,
+            &PipelineComposition::default(),
+        );
+
+        assert!(!ok, "a route path the default listener never delivers must not reload");
+        assert_eq!(
+            config.filter_chains[0].filters.len(),
+            1,
+            "a rejected reload must leave the running config untouched"
+        );
+        assert_eq!(hash, original_hash, "a rejected reload must leave the hash untouched");
+    }
+
+    #[test]
     fn startup_precheck_applies_an_edit_made_after_load() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("praxis.yaml");

@@ -13,6 +13,7 @@ use tracing::warn;
 
 use super::{
     branch_chain::validate_branch_chains,
+    canonical_paths::validate_canonical_rule_paths,
     cluster::validate_clusters,
     filter_chain::{validate_filter_chains, validate_selected_upstream_matchers},
     forward_proxy::validate_forward_proxy_listeners,
@@ -91,6 +92,7 @@ impl Config {
         crate::config::jobs::validate_listener_job_queues(&self.listeners, self.jobs.as_ref())?;
         validate_filter_chains(&self.filter_chains, &self.listeners)?;
         validate_branch_chains(&self.filter_chains)?;
+        validate_canonical_rule_paths(&self.filter_chains, &self.listeners)?;
         let metrics_address = self
             .admin
             .metrics_address

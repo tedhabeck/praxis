@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! Refuse rule paths that a canonicalizing listener would never deliver.
+
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
+
+use super::inline_clusters::{STEP_BEARING_FILTER, extract_step_filters};
+use crate::{
+    config::{ChainRef, Condition, FilterChainConfig, FilterEntry, Listener, PathNormalization, ProtocolKind},
+    errors::ProxyError,
+    path::canonicalize_path,
+};
+
+/// Refuse a route or condition path that a canonicalizing HTTP listener would
+/// never deliver, so no rule silently stops matching and lets requests fall
+/// through to a looser one. Each such listener checks every chain it reaches,
+/// directly or through named branches; `none` listeners check nothing.
+pub(super) fn validate_canonical_rule_paths(
+    chains: &[FilterChainConfig],
+    listeners: &[Listener],
+) -> Result<(), ProxyError> {
+    let by_name: HashMap<&str, &FilterChainConfig> = chains.iter().map(|chain| (chain.name.as_str(), chain)).collect();
+    let canonical = listeners.iter().filter(|listener| {
+        listener.protocol == ProtocolKind::Http && listener.path_normalization() == PathNormalization::Canonical
+    });
+    for listener in canonical {
+        let mut pending = listener.filter_chains.clone();
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            let Some(chain) = by_name.get(name.as_str()).filter(|_| seen.insert(name.clone())) else {
+                continue;
+            };
+            let mut paths = Vec::new();
+            condition_paths(&chain.conditions, &mut paths);
+            for entry in &chain.filters {
+                entry_paths(&name, entry, &mut paths, &mut pending)?;
+            }
+            for path in &paths {
+                check_path(listener, &name, path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect one entry's condition and router paths, recursing into inline
+/// branch chains and iterative-router steps; named branch chains are queued.
+fn entry_paths(
+    chain_name: &str,
+    entry: &FilterEntry,
+    paths: &mut Vec<String>,
+    pending: &mut Vec<String>,
+) -> Result<(), ProxyError> {
+    condition_paths(&entry.conditions, paths);
+    if entry.filter_type == "router"
+        && let Some(serde_yaml::Value::Sequence(routes)) = entry.config.get("routes")
+    {
+        for key in ["path", "path_prefix"] {
+            paths.extend(
+                routes
+                    .iter()
+                    .filter_map(|route| route.get(key)?.as_str().map(str::to_owned)),
+            );
+        }
+    }
+    for chain_ref in entry.branch_chains.iter().flatten().flat_map(|branch| &branch.chains) {
+        match chain_ref {
+            ChainRef::Named(name) => pending.push(name.clone()),
+            ChainRef::Inline { filters, .. } => {
+                for nested in filters {
+                    entry_paths(chain_name, nested, paths, pending)?;
+                }
+            },
+        }
+    }
+    if entry.filter_type == STEP_BEARING_FILTER {
+        for nested in extract_step_filters(chain_name, entry)? {
+            entry_paths(chain_name, &nested, paths, pending)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collect the `path` and `path_prefix` of every `when`/`unless` condition.
+fn condition_paths(conditions: &[Condition], paths: &mut Vec<String>) {
+    for condition in conditions {
+        let (Condition::When(matcher) | Condition::Unless(matcher)) = condition;
+        paths.extend([&matcher.path, &matcher.path_prefix].into_iter().flatten().cloned());
+    }
+}
+
+/// Refuse `path` unless `listener` would deliver it unchanged.
+fn check_path(listener: &Listener, chain_name: &str, path: &str) -> Result<(), ProxyError> {
+    let reason = match canonicalize_path(path, listener.escaped_slashes()) {
+        Ok(Cow::Borrowed(_)) => return Ok(()),
+        Ok(Cow::Owned(canonical)) => format!("use '{canonical}' instead"),
+        Err(err) => format!("{err}, which the listener refuses, so this rule can never match"),
+    };
+    Err(ProxyError::Config(format!(
+        "listener '{}', chain '{chain_name}': rule path '{path}' is not canonical; {reason}",
+        listener.name
+    )))
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::expect_used, reason = "tests use expect for brevity")]
+mod tests {
+    use crate::config::Config;
+
+    /// A config whose `main` chain holds `filters`, used by a listener per
+    /// entry in `listener_settings` (extra listener YAML, may be empty).
+    fn config(listener_settings: &[&str], filters: &str) -> String {
+        let listeners: String = listener_settings
+            .iter()
+            .enumerate()
+            .map(|(idx, settings)| {
+                format!("  - name: l{idx}\n    address: \"127.0.0.1:1808{idx}\"\n    filter_chains: [main]\n{settings}")
+            })
+            .collect();
+        format!("listeners:\n{listeners}filter_chains:\n  - name: main\n    filters:\n{filters}")
+    }
+
+    /// A router filter entry with one route line (`path:` or `path_prefix:`).
+    fn router(route: &str) -> String {
+        format!("      - filter: router\n        routes:\n          - {route}\n            cluster: web\n")
+    }
+
+    /// Settings line for `path_normalization: none`.
+    const NONE: &str = "    path_normalization: none\n";
+
+    /// Settings line for `escaped_slashes: keep`.
+    const KEEP: &str = "    escaped_slashes: keep\n";
+
+    /// Load `yaml` and return the refusal message.
+    fn load_err(yaml: &str) -> String {
+        Config::from_yaml(yaml)
+            .expect_err("config should be refused")
+            .to_string()
+    }
+
+    #[test]
+    fn non_canonical_route_prefix_fails_under_default_listener() {
+        let err = load_err(&config(&[""], &router("path_prefix: \"/caf%c3%a9\"")));
+        assert!(
+            err.contains("listener 'l0'") && err.contains("chain 'main'") && err.contains("'/caf%c3%a9'"),
+            "error names listener, chain and path: {err}"
+        );
+        assert!(
+            err.contains("use '/caf%C3%A9' instead"),
+            "error gives canonical form: {err}"
+        );
+    }
+
+    #[test]
+    fn non_canonical_exact_route_path_fails_under_default_listener() {
+        let err = load_err(&config(&[""], &router("path: \"/a/./b\"")));
+        assert!(err.contains("use '/a/b' instead"), "error gives canonical form: {err}");
+    }
+
+    #[test]
+    fn non_canonical_condition_path_fails_under_default_listener() {
+        let filters =
+            "      - filter: headers\n        conditions:\n          - when:\n              path_prefix: \"//admin\"\n";
+        let err = load_err(&config(&[""], filters));
+        assert!(err.contains("use '/admin' instead"), "condition path is checked: {err}");
+    }
+
+    #[test]
+    fn non_canonical_chain_condition_path_fails_under_default_listener() {
+        let yaml = config(&[""], "      - filter: headers\n").replace(
+            "  - name: main\n",
+            "  - name: main\n    conditions:\n      - unless:\n          path: \"/%61dmin\"\n",
+        );
+        let err = load_err(&yaml);
+        assert!(
+            err.contains("use '/admin' instead"),
+            "chain condition path is checked: {err}"
+        );
+    }
+
+    #[test]
+    fn chain_used_only_by_none_listeners_loads() {
+        Config::from_yaml(&config(&[NONE, NONE], &router("path_prefix: \"/caf%c3%a9\"")))
+            .expect("a chain used only by none listeners is not checked");
+    }
+
+    #[test]
+    fn chain_shared_by_none_and_default_listener_is_checked() {
+        let err = load_err(&config(&[NONE, ""], &router("path_prefix: \"//x\"")));
+        assert!(err.contains("listener 'l1'"), "the default listener is named: {err}");
+    }
+
+    #[test]
+    fn uppercase_escaped_slash_fails_under_reject_and_loads_under_keep() {
+        let route = router("path_prefix: \"/a%2Fb\"");
+        let err = load_err(&config(&[""], &route));
+        assert!(err.contains("can never match"), "reject refuses %2F: {err}");
+        Config::from_yaml(&config(&[KEEP], &route)).expect("keep listener accepts uppercase %2F");
+    }
+
+    #[test]
+    fn lowercase_escaped_slash_fails_under_reject_and_keep() {
+        let route = router("path_prefix: \"/a%2fb\"");
+        let err = load_err(&config(&[""], &route));
+        assert!(err.contains("can never match"), "reject refuses %2f: {err}");
+        let keep_err = load_err(&config(&[KEEP], &route));
+        assert!(
+            keep_err.contains("use '/a%2Fb' instead"),
+            "keep wants uppercase hex: {keep_err}"
+        );
+    }
+
+    #[test]
+    fn route_in_inline_branch_chain_is_checked() {
+        let filters = "      - filter: headers\n        branch_chains:\n          - name: br\n            chains:\n              - name: inl\n                filters:\n                  - filter: router\n                    routes:\n                      - path_prefix: \"//x\"\n                        cluster: web\n      - filter: static_response\n        status: 200\n";
+        let err = load_err(&config(&[""], filters));
+        assert!(
+            err.contains("use '/x' instead"),
+            "inline branch route is checked: {err}"
+        );
+    }
+
+    #[test]
+    fn chain_reached_through_named_branch_is_checked() {
+        let main = config(
+            &[""],
+            "      - filter: headers\n        branch_chains:\n          - name: br\n            chains: [side]\n      - filter: static_response\n        status: 200\n",
+        );
+        let yaml = format!("{main}  - name: side\n    filters:\n{}", router("path_prefix: \"//x\""));
+        let err = load_err(&yaml);
+        assert!(
+            err.contains("chain 'side'") && err.contains("use '/x' instead"),
+            "named branch chain is checked: {err}"
+        );
+    }
+
+    #[test]
+    fn route_in_iterative_router_step_is_checked() {
+        let filters = "      - filter: iterative_request_router\n        initial_step: one\n        steps:\n          - name: one\n            filters:\n              - filter: router\n                routes:\n                  - path_prefix: \"//x\"\n                    cluster: web\n            on_result:\n              - default: true\n                done: true\n";
+        let err = load_err(&config(&[""], filters));
+        assert!(err.contains("use '/x' instead"), "step route is checked: {err}");
+    }
+
+    #[test]
+    fn dot_dot_route_fails_with_never_matches() {
+        let err = load_err(&config(&[""], &router("path_prefix: \"/a/%2e%2e/b\"")));
+        assert!(
+            err.contains("'/a/%2e%2e/b'") && err.contains("dot-dot") && err.contains("can never match"),
+            "dot-dot path can never match: {err}"
+        );
+    }
+
+    #[test]
+    fn canonical_paths_load() {
+        Config::from_yaml(&config(&[""], &router("path_prefix: \"/caf%C3%A9/a\"")))
+            .expect("canonical route path loads");
+    }
+}
