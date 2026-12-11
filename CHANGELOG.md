@@ -19,6 +19,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Filtered callouts expose dial accounting through
+  `FilteredSubrequestExecutor::run_classified_detailed` → `ClassifiedCallout`
+  (`outcome`, optional `transport_failure`, `dial_attempts`) and the same
+  fields on `OutboundHttpOutcome`. `dial_attempts` increments when
+  `RequestProgress` marks dial start (after circuit/admission), so open-circuit
+  and admission timeouts stay at zero and cancellation after dial start still
+  keeps the count. Upload pacing timeouts surface `DeadlineExceeded`; a genuine
+  upstream 504 leaves `transport_failure` unset (#1753).
+
+- Experimental managed WebSocket applications can stream filtered HTTP
+  callouts through the claiming filter's configured outbound chain.
+
 - Buffered sub-responses expose terminal HTTP/2 trailers as
   `SubResponse.trailers: Option<Box<HeaderMap>>` (#1740). `None` means no
   trailer block (or an adapter that cannot surface one); `Some` is the
@@ -248,6 +260,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   when a `result.content` rule needs or produces text for it, because binary
   data cannot be inspected.
 
+- Fuzz testing (`tests/fuzz`, `make fuzz`/`fuzz-build`): a differential
+  fuzz target checks the SIMD-accelerated JSON string-delimiter scanner
+  (`json_ops::simd_scan`, the workspace's only `unsafe` code) against its
+  scalar fallback on arbitrary input. Runs nightly on a bounded schedule
+  (`.github/workflows/fuzz.yaml`).
+
 - Experimental `runtime.overload_actions` (requires
   `runtime.overload_gauges` and the `overload-actions` Cargo feature)
   requests allocator purging under memory pressure when a callback is registered,
@@ -261,6 +279,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   must register an allocator callback themselves.
   `runtime.overload_purge: false` disables explicit allocator purging while
   retaining the other overload actions; changing it requires a restart.
+
+- Add a [production-readiness checklist](docs/operating/production-readiness.md)
+  linked from the documentation index, covering build and version,
+  configuration, network exposure, TLS, access control, traffic lifecycle,
+  observability, and capacity.
 
 - `praxis_filter_active{filter}` reports running or awaiting HTTP and TCP filter
   hooks, including branch request hooks. `praxis_body_buffer_bytes` reports
